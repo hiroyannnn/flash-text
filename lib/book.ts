@@ -1,5 +1,7 @@
 import JSZip from "jszip";
-import { type Chunk, splitIntoChunks } from "./reading";
+import { type Chunk, blockText, splitIntoChunks } from "./reading";
+
+export { REVIEW_TEXT, blockText } from "./reading";
 
 export type BookDocument = {
   schemaVersion: 1;
@@ -47,12 +49,6 @@ export type BookDocument = {
   )[];
 };
 
-export const REVIEW_TEXT = "［原文を確認］";
-
-export function blockText(block: BookDocument["blocks"][number]): string {
-  return block.kind === "review" ? REVIEW_TEXT : block.canonicalText;
-}
-
 export function bookChunks(
   book: BookDocument,
   size: number,
@@ -87,16 +83,24 @@ export function bookChunks(
 }
 
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_TOTAL_EXPANDED_BYTES = 25 * 1024 * 1024;
 const MAX_ENTRIES = 2000;
+const MAX_BLOCKS = 50_000;
 const MAX_CHAPTER_BYTES = 500_000;
 const MAX_BOOK_CHARS = 5_000_000;
+const MAX_TITLE_CHARS = 200;
 
-function readText(entry: JSZip.JSZipObject, limit: number): Promise<string> {
+function readText(
+  entry: JSZip.JSZipObject,
+  limit: number,
+  budget: { remaining: number }
+): Promise<string> {
+  const effectiveLimit = Math.min(limit, budget.remaining);
   const data = entry as JSZip.JSZipObject & {
     _data?: { uncompressedSize?: number };
   };
   const tooLarge = () => new Error("EPUB内のファイルが大きすぎます");
-  if ((data._data?.uncompressedSize ?? 0) > limit)
+  if (effectiveLimit <= 0 || (data._data?.uncompressedSize ?? 0) > effectiveLimit)
     return Promise.reject(tooLarge());
   // The declared size is untrusted; enforce the limit on bytes actually emitted.
   const archiveEntry = entry as JSZip.JSZipObject & {
@@ -104,26 +108,45 @@ function readText(entry: JSZip.JSZipObject, limit: number): Promise<string> {
   };
   return new Promise((resolve, reject) => {
     const stream = archiveEntry.internalStream("uint8array");
-    const decoder = new TextDecoder();
+    const decoder = new TextDecoder("utf-8", { fatal: true });
     let bytes = 0;
     let text = "";
     stream
       .on("data", (chunk) => {
         bytes += chunk.byteLength;
-        if (bytes > limit) {
+        budget.remaining -= chunk.byteLength;
+        if (bytes > effectiveLimit || budget.remaining < 0) {
           stream.pause();
           reject(tooLarge());
           return;
         }
-        text += decoder.decode(chunk, { stream: true });
+        try {
+          text += decoder.decode(chunk, { stream: true });
+        } catch {
+          stream.pause();
+          reject(new Error("EPUB内の文字コードを読み込めません"));
+        }
       })
       .on("error", reject)
-      .on("end", () => resolve(text + decoder.decode()))
+      .on("end", () => {
+        try {
+          resolve(text + decoder.decode());
+        } catch {
+          reject(new Error("EPUB内の文字コードを読み込めません"));
+        }
+      })
       .resume();
   });
 }
 
+function rejectUnsafeXmlDeclarations(source: string): void {
+  // Block XML entity expansion declarations (e.g. Billion Laughs / external entities).
+  if (/<!ENTITY\b/i.test(source))
+    throw new Error("EPUBに非対応のXML宣言が含まれています");
+}
+
 function parseXml(source: string): Document {
+  rejectUnsafeXmlDeclarations(source);
   const document = new DOMParser().parseFromString(source, "application/xml");
   if (document.querySelector("parsererror"))
     throw new Error("EPUBのXMLを解析できません");
@@ -159,11 +182,17 @@ function safePath(base: string, href: string): string {
 function paragraphs(
   source: string
 ): { kind: "heading" | "paragraph"; text: string }[] {
+  rejectUnsafeXmlDeclarations(source);
   const doc = new DOMParser().parseFromString(source, "application/xhtml+xml");
   if (doc.querySelector("parsererror"))
     throw new Error("本文のXHTMLを解析できません");
   const body = doc.getElementsByTagName("body")[0];
   if (!body) return [];
+  for (const nonContent of Array.from(
+    body.querySelectorAll("script,style,noscript")
+  )) {
+    nonContent.remove();
+  }
   const selected = Array.from(
     body.querySelectorAll("h1,h2,h3,h4,h5,h6,p,li,blockquote")
   )
@@ -202,24 +231,35 @@ export async function importEpub(file: File): Promise<BookDocument> {
     };
     return sum + (data._data?.uncompressedSize ?? 0);
   }, 0);
-  if (declaredSize > 25 * 1024 * 1024)
+  if (declaredSize > MAX_TOTAL_EXPANDED_BYTES)
     throw new Error("EPUBの展開サイズが大きすぎます");
   if (zip.file("META-INF/encryption.xml")) {
     throw new Error("暗号化されたEPUBには対応していません");
   }
+  const budget = { remaining: MAX_TOTAL_EXPANDED_BYTES };
   const container = zip.file("META-INF/container.xml");
   if (!container) throw new Error("EPUBの目次情報がありません");
-  const containerXml = parseXml(await readText(container, 100_000));
+  const containerXml = parseXml(await readText(container, 100_000, budget));
   const root = Array.from(containerXml.getElementsByTagName("rootfile"))[0];
   const opfPath = root?.getAttribute("full-path");
   if (!opfPath) throw new Error("EPUBの書籍情報がありません");
   const opf = zip.file(safePath("", opfPath));
   if (!opf) throw new Error("EPUBの書籍情報を開けません");
-  const packageXml = parseXml(await readText(opf, 1_000_000));
-  const title =
+  const packageXml = parseXml(await readText(opf, 1_000_000, budget));
+  const rawTitle =
     Array.from(packageXml.getElementsByTagName("*"))
       .find((element) => element.localName === "title")
       ?.textContent?.trim() || file.name;
+  const sanitizedTitle = Array.from(rawTitle, (ch) => {
+    const code = ch.charCodeAt(0);
+    return code < 0x20 || code === 0x7f ? " " : ch;
+  })
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim();
+  const title =
+    Array.from(sanitizedTitle).slice(0, MAX_TITLE_CHARS).join("") ||
+    "無題のEPUB";
   const manifest = Array.from(packageXml.getElementsByTagName("*")).find(
     (element) => element.localName === "manifest"
   );
@@ -275,10 +315,11 @@ export async function importEpub(file: File): Promise<BookDocument> {
       ordinal: book.units.length + 1,
       epubHref: href,
     });
-    const chapter = await readText(entry, MAX_CHAPTER_BYTES);
+    const chapter = await readText(entry, MAX_CHAPTER_BYTES, budget);
     for (const part of paragraphs(chapter)) {
       total += Array.from(part.text).length;
-      if (total > MAX_BOOK_CHARS) throw new Error("本文が大きすぎます");
+      if (total > MAX_BOOK_CHARS || book.blocks.length >= MAX_BLOCKS)
+        throw new Error("本文が大きすぎます");
       book.blocks.push({
         id: `b${book.blocks.length + 1}`,
         kind: part.kind,

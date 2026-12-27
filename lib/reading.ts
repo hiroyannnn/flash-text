@@ -1,3 +1,13 @@
+import type { BookDocument } from "./book";
+
+export const REVIEW_TEXT = "［原文を確認］";
+
+export function blockText(block: BookDocument["blocks"][number]): string {
+  return block.kind === "review" ? REVIEW_TEXT : block.canonicalText;
+}
+
+export type Heading = { blockId: string; title: string; offset: number };
+
 export type Chunk = {
   text: string;
   start: number;
@@ -58,4 +68,68 @@ export function readingProgress(
   return total > 0
     ? Math.max(0, Math.min(99, Math.floor((offset / total) * 100)))
     : 0;
+}
+
+export function extractHeadings(book: BookDocument): Heading[] {
+  const headings: Heading[] = [];
+  let offset = 0;
+  for (const block of book.blocks) {
+    const text = blockText(block);
+    if (block.kind === "heading")
+      headings.push({ blockId: block.id, title: text, offset });
+    offset += Array.from(text).length + 1;
+  }
+  return headings;
+}
+
+export function currentHeadingAt(
+  headings: Heading[],
+  offset: number
+): Heading | null {
+  let current: Heading | null = null;
+  for (const heading of headings) {
+    if (heading.offset > offset) break;
+    current = heading;
+  }
+  return current;
+}
+
+export function estimateRemainingMinutes(
+  remainingChars: number,
+  cpm: number
+): number {
+  if (remainingChars <= 0) return 0;
+  if (cpm <= 0) throw new RangeError("CPM must be positive");
+  return Math.ceil(remainingChars / cpm);
+}
+
+export function contextWindow(
+  chunks: Chunk[],
+  currentIndex: number,
+  radius = 5
+): { before: string; current: string; after: string } {
+  const current = chunks[currentIndex];
+  if (!current) return { before: "", current: "", after: "" };
+  let before = "";
+  let after = "";
+  let edge = current.start;
+  // Offsets skip one code point between blocks; show that gap as a space.
+  for (
+    let index = currentIndex - 1;
+    index >= Math.max(0, currentIndex - radius);
+    index--
+  ) {
+    const chunk = chunks[index];
+    before = `${chunk.text}${chunk.end < edge ? " " : ""}${before}`;
+    edge = chunk.start;
+  }
+  edge = current.end;
+  for (const chunk of chunks.slice(
+    currentIndex + 1,
+    currentIndex + 1 + radius
+  )) {
+    after += `${chunk.start > edge ? " " : ""}${chunk.text}`;
+    edge = chunk.end;
+  }
+  return { before, current: current.text, after };
 }

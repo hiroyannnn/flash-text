@@ -25,6 +25,31 @@ class FakeRequest<T> {
   onupgradeneeded: (() => void) | null = null;
 }
 
+class FakeKeyRange {
+  private constructor(
+    private lower: string,
+    private upper: string,
+    private lowerOpen: boolean,
+    private upperOpen: boolean
+  ) {}
+
+  static bound(
+    lower: string,
+    upper: string,
+    lowerOpen = false,
+    upperOpen = false
+  ): FakeKeyRange {
+    return new FakeKeyRange(lower, upper, lowerOpen, upperOpen);
+  }
+
+  includes(key: string): boolean {
+    return (
+      (this.lowerOpen ? key > this.lower : key >= this.lower) &&
+      (this.upperOpen ? key < this.upper : key <= this.upper)
+    );
+  }
+}
+
 class FakeObjectStore {
   constructor(
     private transaction: FakeTransaction,
@@ -64,6 +89,21 @@ class FakeObjectStore {
     return this.transaction.enqueue(() => {
       const value = this.store.records.get(String(key));
       return value === undefined ? undefined : cloneValue(value);
+    });
+  }
+
+  delete(query: IDBValidKey | FakeKeyRange): FakeRequest<undefined> {
+    if (this.transaction.mode === "readonly") throw domError("ReadOnlyError");
+    return this.transaction.enqueue(() => {
+      for (const key of Array.from(this.store.records.keys())) {
+        if (
+          query instanceof FakeKeyRange
+            ? query.includes(key)
+            : key === String(query)
+        )
+          this.store.records.delete(key);
+      }
+      return undefined;
     });
   }
 
@@ -193,6 +233,10 @@ const fakeIndexedDB = {
 if (!("indexedDB" in globalThis)) {
   Object.defineProperty(globalThis, "indexedDB", {
     value: fakeIndexedDB,
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, "IDBKeyRange", {
+    value: FakeKeyRange,
     configurable: true,
   });
 }

@@ -1,9 +1,17 @@
+import { z } from "zod";
 import { type BookDocument, blockText } from "./book";
+import {
+  SETTINGS_KEY,
+  loadReaderSettings,
+  saveReaderSettings,
+  validSettings,
+} from "./reader-settings";
 import { textTitle, validTextDocument } from "./text-document";
 
 const DB_NAME = "flash-text-books";
 const STORE_NAME = "books";
 const IMAGE_STORE = "images";
+const POSITION_PREFIX = "flash-position:";
 
 export type ReadingState = {
   offset: number;
@@ -78,6 +86,9 @@ export function saveBook(book: BookDocument): Promise<IDBValidKey> {
   return request("readwrite", (store) => store.put(book));
 }
 
+const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/webp", "image/jpeg"]);
+const MAX_STORED_IMAGE_BYTES = 10 * 1024 * 1024;
+
 export async function saveFlashbook(
   book: BookDocument,
   images: { unitId: string; blob: Blob }[]
@@ -89,17 +100,42 @@ export async function saveFlashbook(
         [STORE_NAME, IMAGE_STORE],
         "readwrite"
       );
-      transaction.objectStore(STORE_NAME).put(book);
-      for (const image of images) {
-        transaction
-          .objectStore(IMAGE_STORE)
-          .put(image.blob, `${book.documentId}:${image.unitId}`);
-      }
+      const bookStore = transaction.objectStore(STORE_NAME);
+      const imageStore = transaction.objectStore(IMAGE_STORE);
+      let failure: unknown;
+      const existingReq = bookStore.get(book.documentId);
+      existingReq.onsuccess = () => {
+        const existing = existingReq.result as Partial<BookDocument> | undefined;
+        if (
+          existing &&
+          typeof existing === "object" &&
+          existing.sourceKind &&
+          existing.sourceKind !== book.sourceKind
+        ) {
+          failure = new Error("別形式の保存済み本とは上書きできません");
+          transaction.abort();
+          return;
+        }
+        bookStore.put(book);
+        // Remove stale images from an earlier revision before storing the current set.
+        imageStore.delete(
+          IDBKeyRange.bound(
+            `${book.documentId}:`,
+            `${book.documentId};`,
+            false,
+            true
+          )
+        );
+        for (const image of images) {
+          imageStore.put(image.blob, `${book.documentId}:${image.unitId}`);
+        }
+      };
       transaction.oncomplete = () => resolve();
-      transaction.onerror = () => reject(transaction.error);
+      transaction.onerror = () => reject(failure ?? transaction.error);
       transaction.onabort = () =>
         reject(
-          transaction.error ??
+          failure ??
+            transaction.error ??
             new DOMException("保存を中止しました", "AbortError")
         );
     });
@@ -119,11 +155,59 @@ export async function getSourceImage(
       const action = transaction
         .objectStore(IMAGE_STORE)
         .get(`${book.documentId}:${unitId}`);
-      action.onsuccess = () => resolve(action.result as Blob | undefined);
+      action.onsuccess = () => {
+        const value = action.result;
+        if (value === undefined) {
+          resolve(undefined);
+          return;
+        }
+        if (
+          !(value instanceof Blob) ||
+          value.size > MAX_STORED_IMAGE_BYTES ||
+          (value.type && !ALLOWED_IMAGE_MIMES.has(value.type))
+        ) {
+          resolve(undefined);
+          return;
+        }
+        resolve(value);
+      };
       action.onerror = () => reject(action.error);
     });
   } finally {
     db.close();
+  }
+}
+
+export async function deleteBook(documentId: string): Promise<void> {
+  const db = await openDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction(
+        [STORE_NAME, IMAGE_STORE],
+        "readwrite"
+      );
+      transaction.objectStore(STORE_NAME).delete(documentId);
+      // ";" follows ":" in key order, so this covers exactly `${documentId}:*`.
+      transaction
+        .objectStore(IMAGE_STORE)
+        .delete(
+          IDBKeyRange.bound(`${documentId}:`, `${documentId};`, false, true)
+        );
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () =>
+        reject(
+          transaction.error ??
+            new DOMException("削除を中止しました", "AbortError")
+        );
+    });
+  } finally {
+    db.close();
+  }
+  try {
+    window.localStorage.removeItem(`${POSITION_PREFIX}${documentId}`);
+  } catch {
+    // The book is already gone; reporting a failure here would claim it still exists.
   }
 }
 
@@ -256,7 +340,7 @@ export function savePosition(
   const isCompleted = completed && offset === bookLength(book);
   const updatedAt = new Date().toISOString();
   window.localStorage.setItem(
-    `flash-position:${book.documentId}`,
+    `${POSITION_PREFIX}${book.documentId}`,
     JSON.stringify({
       revisionId: book.revisionId,
       blockId: block.id,
@@ -270,7 +354,9 @@ export function savePosition(
 
 export function loadReadingState(book: BookDocument): ReadingState {
   // Storage access failures must reach the UI so it cannot overwrite an unread bookmark.
-  const raw = window.localStorage.getItem(`flash-position:${book.documentId}`);
+  const raw = window.localStorage.getItem(
+    `${POSITION_PREFIX}${book.documentId}`
+  );
   if (raw === null) return emptyReadingState();
   try {
     const saved = JSON.parse(raw);
@@ -306,6 +392,131 @@ export function loadReadingState(book: BookDocument): ReadingState {
   } catch {
     return emptyReadingState("invalid");
   }
+}
+
+export function markBookCompleted(book: BookDocument): ReadingState {
+  return savePosition(book, bookLength(book), true);
+}
+
+export function markBookUnread(book: BookDocument): ReadingState {
+  window.localStorage.removeItem(`${POSITION_PREFIX}${book.documentId}`);
+  return emptyReadingState();
+}
+
+export const MAX_BACKUP_BYTES = 1024 * 1024;
+const MAX_BACKUP_POSITIONS = 1000;
+const VALID_BACKUP_DOCUMENT_ID =
+  /^(?:[0-9a-f]{64}|text:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+// Bookmarks written before completion tracking have neither completed nor updatedAt.
+const backupPosition = z.object({
+  revisionId: z.string().min(1).max(128),
+  blockId: z.string().min(1).max(128),
+  offsetCp: z.number().int().min(0).max(5_000_000),
+  completed: z.boolean().optional(),
+  updatedAt: z
+    .string()
+    .max(64)
+    .refine((value) => Number.isFinite(Date.parse(value)))
+    .optional(),
+});
+const readingBackup = z.object({
+  version: z.literal(1),
+  exportedAt: z
+    .string()
+    .max(64)
+    .refine((value) => Number.isFinite(Date.parse(value))),
+  settings: z
+    .object({
+      speed: z.number(),
+      chunkSize: z.number(),
+      speedMode: z.enum(["low", "mid", "high", "custom"]),
+    })
+    .refine(validSettings)
+    .nullable(),
+  positions: z
+    .record(z.string().regex(VALID_BACKUP_DOCUMENT_ID), backupPosition)
+    .refine((positions) => Object.keys(positions).length <= MAX_BACKUP_POSITIONS),
+});
+
+function parseJson(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+export function exportReadingBackup(): string {
+  const storage = window.localStorage;
+  const positions: [string, z.infer<typeof backupPosition>][] = [];
+  for (
+    let index = 0;
+    index < storage.length && positions.length < MAX_BACKUP_POSITIONS;
+    index++
+  ) {
+    const key = storage.key(index);
+    if (!key?.startsWith(POSITION_PREFIX)) continue;
+    const documentId = key.slice(POSITION_PREFIX.length);
+    if (!VALID_BACKUP_DOCUMENT_ID.test(documentId)) continue;
+    const entry = backupPosition.safeParse(
+      parseJson(storage.getItem(key) ?? "")
+    );
+    if (entry.success) positions.push([documentId, entry.data]);
+  }
+  const { settings, invalid } = loadReaderSettings();
+  return JSON.stringify(
+    {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      settings:
+        invalid || storage.getItem(SETTINGS_KEY) === null ? null : settings,
+      positions: Object.fromEntries(positions),
+    },
+    null,
+    2
+  );
+}
+
+export function importReadingBackup(raw: string): {
+  restoredBooks: number;
+  restoredSettings: boolean;
+} {
+  if (new TextEncoder().encode(raw).byteLength > MAX_BACKUP_BYTES)
+    throw new Error("1MB以下のバックアップファイルを選んでください");
+  const parsed = readingBackup.safeParse(parseJson(raw));
+  if (!parsed.success)
+    throw new Error("読書記録のバックアップとして読み込めません");
+  const { settings, positions } = parsed.data;
+  const storage = window.localStorage;
+  const entries = Object.entries(positions).map(
+    ([id, position]) =>
+      [`${POSITION_PREFIX}${id}`, JSON.stringify(position)] as const
+  );
+  const touchedKeys = [
+    ...(settings !== null ? [SETTINGS_KEY] : []),
+    ...entries.map(([key]) => key),
+  ];
+  const previous = touchedKeys.map(
+    (key) => [key, storage.getItem(key)] as const
+  );
+  try {
+    for (const [key, value] of entries) storage.setItem(key, value);
+    if (settings) saveReaderSettings(settings);
+  } catch (error) {
+    // Free the space first so that writing the old values back cannot hit the quota.
+    try {
+      for (const [key] of previous) storage.removeItem(key);
+      for (const [key, value] of previous)
+        if (value !== null) storage.setItem(key, value);
+    } catch {
+      throw new Error(
+        "読書記録の復元に失敗し、元の記録も戻せませんでした。保存容量を確認してください。"
+      );
+    }
+    throw error;
+  }
+  return { restoredBooks: entries.length, restoredSettings: settings !== null };
 }
 
 /** Compatibility for callers that only need the legacy numeric position. */

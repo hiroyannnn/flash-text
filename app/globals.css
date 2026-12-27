@@ -10,6 +10,12 @@ body {
   .text-balance {
     text-wrap: balance;
   }
+  .pb-safe {
+    padding-bottom: max(1.5rem, env(safe-area-inset-bottom));
+  }
+  .pr-safe {
+    padding-right: max(1.5rem, env(safe-area-inset-right));
+  }
 }
 
 @layer base {
@@ -88,7 +94,13 @@ body {
   * {
     @apply border-border;
   }
+  html,
+  body {
+    touch-action: manipulation;
+  }
   body {
     @apply bg-background text-foreground;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right)
+      env(safe-area-inset-bottom) env(safe-area-inset-left);
   }
 }
