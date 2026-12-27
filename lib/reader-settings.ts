@@ -11,7 +11,7 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   speedMode: "mid",
 };
 
-function validSettings(value: ReaderSettings): boolean {
+export function validSettings(value: ReaderSettings): boolean {
   if (
     !value ||
     !Number.isInteger(value.speed) ||

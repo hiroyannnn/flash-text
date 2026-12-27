@@ -2,6 +2,8 @@
 
 import type React from "react";
 
+import { BackupControls } from "@/components/backup-controls";
+import { Bookshelf } from "@/components/bookshelf";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -23,6 +25,7 @@ import {
 } from "@/components/ui/sheet";
 import { Slider } from "@/components/ui/slider";
 import { Textarea } from "@/components/ui/textarea";
+import { useScreenWakeLock } from "@/hooks/use-screen-wake-lock";
 import {
   type BookDocument,
   bookChunks,
@@ -32,9 +35,12 @@ import {
 import {
   type ReadingState,
   bookLength,
+  deleteBook,
   getSourceImage,
   listSavedBooks,
   loadReadingState,
+  markBookCompleted,
+  markBookUnread,
   renameTextBook,
   saveBook,
   saveFlashbook,
@@ -52,7 +58,11 @@ import {
 import {
   type Chunk,
   chunkIndexAt,
+  contextWindow,
+  currentHeadingAt,
   displayDurationMs,
+  estimateRemainingMinutes,
+  extractHeadings,
   readingProgress,
   splitIntoChunks,
 } from "@/lib/reading";
@@ -61,8 +71,16 @@ import {
   importTextFile,
   textTitle,
 } from "@/lib/text-document";
-import { Pause, Play, RotateCcw, Settings } from "lucide-react";
+import { List, Pause, Play, RotateCcw, Settings } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+const CONTEXT_GRAPHEMES = 20;
+const STEPS = [
+  [-15, "-15"],
+  [-5, "-5"],
+  [-1, "-1"],
+  [1, "+1"],
+] as const;
 
 export default function FlashReader() {
   const [inputText, setInputText] = useState("");
@@ -91,6 +109,10 @@ export default function FlashReader() {
   const positionReadFailed = positionError === "read";
   const [positionNotice, setPositionNotice] = useState("");
   const [importing, setImporting] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [shelfError, setShelfError] = useState("");
+  const [tocOpen, setTocOpen] = useState(false);
+  const activeHeadingRef = useRef<HTMLButtonElement | null>(null);
   const [sourceUrl, setSourceUrl] = useState<string | null>(null);
   const sourceUrlRef = useRef<string | null>(null);
   const sourceRequestRef = useRef(0);
@@ -128,7 +150,25 @@ export default function FlashReader() {
   const recentBook = sortedBooks.find(
     (book) => bookStates[book.documentId]?.updatedAt
   );
-  const busy = savingText || importing || savingTitle;
+  const busy = savingText || importing || savingTitle || deleting;
+  const currentChunk = chunks[currentChunkIndex];
+  const headings = useMemo(
+    () => (activeBook ? extractHeadings(activeBook) : []),
+    [activeBook]
+  );
+  const currentHeading = currentHeadingAt(headings, position);
+  const remainingChars = readingEnd - position;
+  const context =
+    !isPlaying && currentChunk && !currentChunk.review
+      ? contextWindow(
+          chunks,
+          currentChunkIndex,
+          Math.ceil(CONTEXT_GRAPHEMES / chunkSize)
+        )
+      : null;
+  const canTapToToggle =
+    !!inputText.trim() && !completed && !busy && !currentChunk?.review;
+  useScreenWakeLock(isPlaying);
 
   const changeChunkSize = (size: number) => {
     if (size === chunkSize) return;
@@ -251,6 +291,22 @@ export default function FlashReader() {
     setCompleted(false);
   };
 
+  const stepChunks = (delta: number) => {
+    closeSource();
+    setCurrentChunkIndex((index) =>
+      Math.max(0, Math.min(chunks.length - 1, index + delta))
+    );
+    if (delta < 0) setCompleted(false);
+  };
+
+  const jumpToHeading = (offset: number) => {
+    closeSource();
+    setTocOpen(false);
+    setIsPlaying(false);
+    setCompleted(false);
+    setCurrentChunkIndex(chunkIndexAt(chunks, offset));
+  };
+
   const handleTextChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     closeSource();
     setActiveBook(null);
@@ -265,7 +321,7 @@ export default function FlashReader() {
     setIsPlaying(false);
   };
 
-  const openBook = (book: BookDocument) => {
+  const openBook = (book: BookDocument, size = chunkSize) => {
     let offset = 0;
     let isCompleted = false;
     setPositionNotice("");
@@ -297,7 +353,7 @@ export default function FlashReader() {
       book.sourceKind === "text"
         ? (book.plainText ?? readingText(book))
         : readingText(book);
-    const nextChunks = bookChunks(book, chunkSize, offset);
+    const nextChunks = bookChunks(book, size, offset);
     const index = chunkIndexAt(nextChunks, offset);
     setActiveBook(book);
     setInputText(text);
@@ -341,14 +397,25 @@ export default function FlashReader() {
   const currentBlock = activeBook?.blocks.find(
     (block) => block.id === chunks[currentChunkIndex]?.blockId
   );
-  const sourceUnitId =
+  const illustratedUnitIds = useMemo(
+    () =>
+      new Set(
+        activeBook?.units
+          .filter((unit) => unit.imagePath)
+          .map((unit) => unit.id)
+      ),
+    [activeBook]
+  );
+  const sourceUnitId = (
     currentBlock?.kind === "review"
-      ? currentBlock.sourceUnitIds[0]
-      : currentBlock?.sourceSpans[0]?.unitId;
+      ? currentBlock.sourceUnitIds
+      : currentBlock?.sourceSpans.map((span) => span.unitId)
+  )?.find((unitId) => illustratedUnitIds.has(unitId));
   const sourceBox =
     currentBlock?.kind === "review"
       ? undefined
-      : currentBlock?.sourceSpans[0]?.bbox;
+      : currentBlock?.sourceSpans.find((span) => span.unitId === sourceUnitId)
+          ?.bbox;
 
   const openSource = async () => {
     if (!activeBook || !sourceUnitId) return;
@@ -391,6 +458,60 @@ export default function FlashReader() {
     pendingText.current = null;
     setBodySaveError("");
     setTitleError("");
+  };
+
+  // The open book would write its position again, so it must leave the reader.
+  const closeBook = (book: BookDocument) => {
+    openNewText(
+      draftText.replace(/^\uFEFF/, "") === book.plainText ? "" : draftText
+    );
+    setDraftWarning(false);
+  };
+
+  const changeCompletion = (book: BookDocument, toCompleted: boolean) => {
+    setShelfError("");
+    let state: ReadingState;
+    try {
+      state = toCompleted ? markBookCompleted(book) : markBookUnread(book);
+    } catch {
+      setShelfError(
+        "読了状態を保存できません。変更前の記録は残っています。もう一度お試しください。"
+      );
+      return;
+    }
+    setBookStates((states) => ({ ...states, [book.documentId]: state }));
+    if (activeBook?.documentId !== book.documentId) return;
+    if (!toCompleted) {
+      closeBook(book);
+      return;
+    }
+    closeSource();
+    setIsPlaying(false);
+    setCurrentChunkIndex(chunks.length - 1);
+    setCompleted(true);
+  };
+
+  const removeBook = async (book: BookDocument) => {
+    const isActive = activeBook?.documentId === book.documentId;
+    if (isActive) setIsPlaying(false);
+    setShelfError("");
+    setDeleting(true);
+    try {
+      await deleteBook(book.documentId);
+      if (!mounted.current) return;
+      shelfVersion.current += 1;
+      setBooks((saved) =>
+        saved.filter((item) => item.documentId !== book.documentId)
+      );
+      if (isActive) closeBook(book);
+    } catch {
+      if (mounted.current)
+        setShelfError(
+          "本を削除できません。本と読書位置は残っています。もう一度お試しください。"
+        );
+    } finally {
+      if (mounted.current) setDeleting(false);
+    }
   };
 
   const refreshBookStates = useCallback((savedBooks: BookDocument[]) => {
@@ -438,6 +559,20 @@ export default function FlashReader() {
     },
     []
   );
+
+  const applyRestoredBackup = () => {
+    refreshBookStates(books);
+    if (!activeBook) {
+      restoreSettings(changeChunkSize);
+      return;
+    }
+    let size = chunkSize;
+    restoreSettings((restored) => {
+      size = restored;
+      setChunkSize(restored);
+    });
+    openBook(activeBook, size);
+  };
 
   const persistSettings = (settings: ReaderSettings) => {
     try {
@@ -585,7 +720,7 @@ export default function FlashReader() {
       </h1>
       {settingsFeedback}
 
-      <div className="grid gap-6">
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-6">
         <Card>
           <CardHeader>
             <CardTitle>本を取り込む</CardTitle>
@@ -598,6 +733,7 @@ export default function FlashReader() {
               type="file"
               accept=".epub,.txt,.zip,application/epub+zip,text/plain"
               aria-label="本のファイルを選ぶ"
+              className="block w-full"
               onChange={handleImport}
               disabled={busy}
             />
@@ -635,45 +771,23 @@ export default function FlashReader() {
                 最近の本の続きから
               </Button>
             )}
-            {sortedBooks.map((book) => {
-              const saved = bookStates[book.documentId];
-              return (
-                <div
-                  key={book.documentId}
-                  className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2"
-                >
-                  <span className="truncate">{book.title}</span>
-                  <Button
-                    variant="outline"
-                    disabled={busy}
-                    onClick={() => openBook(book)}
-                  >
-                    続きから
-                  </Button>
-                  <p className="col-span-2 text-sm text-muted-foreground">
-                    {saved ? (
-                      <>
-                        {saved.completed
-                          ? "読了"
-                          : saved.updatedAt || saved.offset > 0
-                            ? "読書中"
-                            : "未読"}
-                        {` · ${readingProgress(saved.offset, lengths.get(book.documentId) ?? 0, saved.completed)}% · 最終読書：`}
-                        {saved.updatedAt ? (
-                          <time dateTime={saved.updatedAt}>
-                            {new Date(saved.updatedAt).toLocaleString("ja-JP")}
-                          </time>
-                        ) : (
-                          "記録なし"
-                        )}
-                      </>
-                    ) : (
-                      "保存情報を読み込めません"
-                    )}
-                  </p>
-                </div>
-              );
-            })}
+            {shelfError && (
+              <p role="alert" className="text-destructive">
+                {shelfError}
+              </p>
+            )}
+            <Bookshelf
+              books={sortedBooks}
+              states={bookStates}
+              lengths={lengths}
+              busy={busy}
+              lockedBookId={
+                positionReadFailed ? (activeBook?.documentId ?? null) : null
+              }
+              onOpen={openBook}
+              onChangeCompletion={changeCompletion}
+              onDelete={(book) => void removeBook(book)}
+            />
             {activeBook && (
               <p className="text-sm text-muted-foreground">
                 {activeBook.title}・取り込み済み範囲
@@ -774,93 +888,160 @@ export default function FlashReader() {
         <Card className="relative">
           <CardHeader>
             <div className="flex justify-between items-center">
-              <CardTitle>フラッシュ表示</CardTitle>
-              <Sheet>
-                <SheetTrigger asChild>
-                  <Button variant="outline" size="icon" aria-label="読書設定">
-                    <Settings className="h-4 w-4" />
-                  </Button>
-                </SheetTrigger>
-                <SheetContent>
-                  <SheetHeader>
-                    <SheetTitle>設定</SheetTitle>
-                    <SheetDescription>
-                      速度とチャンクサイズを調整します
-                    </SheetDescription>
-                  </SheetHeader>
-                  {settingsFeedback}
-                  <div className="space-y-4">
-                    <div>
-                      <h3 className="text-sm font-medium mb-3">速度設定</h3>
-                      <RadioGroup
-                        value={speedMode}
-                        onValueChange={(value) =>
-                          handleSpeedPresetChange(value as SpeedMode)
-                        }
-                        className="flex flex-col space-y-2"
-                      >
-                        <div className="flex items-center space-x-2">
-                          <RadioGroupItem value="low" id="low" />
-                          <Label htmlFor="low">Low (150 CPM)</Label>
-                        </div>
-                        <div className="flex items-center space-x-2">
-                          <RadioGroupItem value="mid" id="mid" />
-                          <Label htmlFor="mid">Mid (300 CPM)</Label>
-                        </div>
-                        <div className="flex items-center space-x-2">
-                          <RadioGroupItem value="high" id="high" />
-                          <Label htmlFor="high">High (600 CPM)</Label>
-                        </div>
-                        <div className="flex items-center space-x-2">
-                          <RadioGroupItem value="custom" id="custom" />
-                          <Label htmlFor="custom">Custom</Label>
-                        </div>
-                      </RadioGroup>
-                    </div>
+              <CardTitle className="text-xl sm:text-2xl">
+                フラッシュ表示
+              </CardTitle>
+              <div className="flex gap-2">
+                <Sheet>
+                  <SheetTrigger asChild>
+                    <Button variant="outline" size="icon" aria-label="読書設定">
+                      <Settings className="h-4 w-4" />
+                    </Button>
+                  </SheetTrigger>
+                  <SheetContent className="overflow-y-auto pb-safe pr-safe">
+                    <SheetHeader>
+                      <SheetTitle>設定</SheetTitle>
+                      <SheetDescription>
+                        速度とチャンクサイズを調整します
+                      </SheetDescription>
+                    </SheetHeader>
+                    {settingsFeedback}
+                    <div className="space-y-4">
+                      <div>
+                        <h3 className="text-sm font-medium mb-3">速度設定</h3>
+                        <RadioGroup
+                          value={speedMode}
+                          onValueChange={(value) =>
+                            handleSpeedPresetChange(value as SpeedMode)
+                          }
+                          className="flex flex-col space-y-2"
+                        >
+                          <div className="flex items-center space-x-2">
+                            <RadioGroupItem value="low" id="low" />
+                            <Label htmlFor="low">Low (150 CPM)</Label>
+                          </div>
+                          <div className="flex items-center space-x-2">
+                            <RadioGroupItem value="mid" id="mid" />
+                            <Label htmlFor="mid">Mid (300 CPM)</Label>
+                          </div>
+                          <div className="flex items-center space-x-2">
+                            <RadioGroupItem value="high" id="high" />
+                            <Label htmlFor="high">High (600 CPM)</Label>
+                          </div>
+                          <div className="flex items-center space-x-2">
+                            <RadioGroupItem value="custom" id="custom" />
+                            <Label htmlFor="custom">Custom</Label>
+                          </div>
+                        </RadioGroup>
+                      </div>
 
-                    {speedMode === "custom" && (
+                      {speedMode === "custom" && (
+                        <div className="space-y-2">
+                          <h3 className="text-sm font-medium">
+                            カスタム速度: {speed} CPM (文字/分)
+                          </h3>
+                          <Slider
+                            value={[speed]}
+                            min={100}
+                            max={1000}
+                            step={10}
+                            onValueChange={(value) =>
+                              applySettings({
+                                speed: value[0],
+                                chunkSize,
+                                speedMode,
+                              })
+                            }
+                          />
+                        </div>
+                      )}
+                    </div>
+                    <div className="grid gap-4 py-4">
                       <div className="space-y-2">
                         <h3 className="text-sm font-medium">
-                          カスタム速度: {speed} CPM (文字/分)
+                          チャンクサイズ: {chunkSize} 文字
                         </h3>
                         <Slider
-                          value={[speed]}
-                          min={100}
-                          max={1000}
-                          step={10}
+                          value={[chunkSize]}
+                          min={1}
+                          max={10}
+                          step={1}
                           onValueChange={(value) =>
                             applySettings({
-                              speed: value[0],
-                              chunkSize,
+                              speed,
+                              chunkSize: value[0],
                               speedMode,
                             })
                           }
                         />
                       </div>
-                    )}
-                  </div>
-                  <div className="grid gap-4 py-4">
-                    <div className="space-y-2">
-                      <h3 className="text-sm font-medium">
-                        チャンクサイズ: {chunkSize} 文字
-                      </h3>
-                      <Slider
-                        value={[chunkSize]}
-                        min={1}
-                        max={10}
-                        step={1}
-                        onValueChange={(value) =>
-                          applySettings({
-                            speed,
-                            chunkSize: value[0],
-                            speedMode,
-                          })
-                        }
-                      />
                     </div>
-                  </div>
-                </SheetContent>
-              </Sheet>
+                    <BackupControls onRestored={applyRestoredBackup} />
+                  </SheetContent>
+                </Sheet>
+                {headings.length > 0 && (
+                  <Sheet
+                    open={tocOpen}
+                    onOpenChange={(open) => {
+                      if (open) setIsPlaying(false);
+                      setTocOpen(open);
+                    }}
+                  >
+                    <SheetTrigger asChild>
+                      <Button variant="outline">
+                        <List className="mr-2 h-4 w-4" /> 目次
+                      </Button>
+                    </SheetTrigger>
+                    <SheetContent
+                      side="bottom"
+                      className="max-h-[80dvh] overflow-y-auto pb-safe"
+                      onOpenAutoFocus={(event) => {
+                        if (!activeHeadingRef.current) return;
+                        event.preventDefault();
+                        activeHeadingRef.current.focus();
+                      }}
+                    >
+                      <SheetHeader>
+                        <SheetTitle>目次</SheetTitle>
+                        <SheetDescription>
+                          選んだ見出しの先頭へ移動して停止します
+                        </SheetDescription>
+                      </SheetHeader>
+                      <ol className="mt-4">
+                        {headings.map((heading) => {
+                          const active =
+                            heading.blockId === currentHeading?.blockId;
+                          return (
+                            <li key={heading.blockId}>
+                              <Button
+                                ref={active ? activeHeadingRef : undefined}
+                                variant={active ? "secondary" : "ghost"}
+                                className={`h-auto min-h-11 w-full justify-between gap-3 whitespace-normal text-left ${
+                                  heading.offset < (currentHeading?.offset ?? 0)
+                                    ? "text-muted-foreground"
+                                    : ""
+                                }`}
+                                aria-current={active ? "location" : undefined}
+                                onClick={() => jumpToHeading(heading.offset)}
+                              >
+                                {heading.title}
+                                <small className="text-muted-foreground">
+                                  {readingProgress(
+                                    heading.offset,
+                                    readingEnd,
+                                    false
+                                  )}
+                                  %
+                                </small>
+                              </Button>
+                            </li>
+                          );
+                        })}
+                      </ol>
+                    </SheetContent>
+                  </Sheet>
+                )}
+              </div>
             </div>
           </CardHeader>
           <CardContent>
@@ -902,7 +1083,12 @@ export default function FlashReader() {
               </div>
             )}
             <div className="flex flex-col items-center">
-              <div className="h-32 flex items-center justify-center w-full mb-4 border rounded-lg">
+              {currentHeading && (
+                <p className="mb-2 max-w-full truncate rounded-full bg-secondary px-3 py-1 text-sm">
+                  {currentHeading.title}
+                </p>
+              )}
+              <div className="relative h-32 flex items-center justify-center w-full mb-4 border rounded-lg">
                 <p className="text-2xl font-medium text-center px-4">
                   {chunks.length > 0
                     ? chunks[currentChunkIndex].review
@@ -910,10 +1096,34 @@ export default function FlashReader() {
                       : chunks[currentChunkIndex].text
                     : "テキストを入力して開始ボタンを押してください"}
                 </p>
+                <button
+                  type="button"
+                  className="absolute inset-0 touch-manipulation rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  aria-label={isPlaying ? "タップで一時停止" : "タップで再生"}
+                  disabled={!canTapToToggle}
+                  onClick={isPlaying ? pauseReading : startReading}
+                />
               </div>
+              {chunks.length > 0 && (
+                // Keeps its height while playing so the controls below do not move under the thumb.
+                <div className="mb-4 min-h-[3.75rem] w-full text-sm">
+                  {context && (
+                    <p
+                      data-testid="reading-context"
+                      className="break-words text-muted-foreground"
+                    >
+                      {context.before}
+                      <mark className="rounded bg-primary/15 font-medium text-foreground">
+                        {context.current}
+                      </mark>
+                      {context.after}
+                    </p>
+                  )}
+                </div>
+              )}
 
               <div
-                className="w-full bg-gray-200 rounded-full h-2.5 mb-6 dark:bg-gray-700"
+                className="w-full bg-gray-200 rounded-full h-2.5 dark:bg-gray-700"
                 role="progressbar"
                 aria-valuenow={progress}
                 aria-valuemin={0}
@@ -926,13 +1136,39 @@ export default function FlashReader() {
                 />
               </div>
 
-              <div className="flex gap-2">
-                {activeBook?.sourceKind === "kindle-capture" &&
-                  currentBlock && (
-                    <Button variant="outline" onClick={() => void openSource()}>
-                      元画像
-                    </Button>
-                  )}
+              <p className="mb-4 mt-2 min-h-5 text-sm text-muted-foreground">
+                {chunks.length > 0 &&
+                  !completed &&
+                  (remainingChars < speed
+                    ? "残り1分未満"
+                    : `残り約 ${estimateRemainingMinutes(remainingChars, speed)} 分`)}
+              </p>
+
+              <div className="mb-3 grid w-full max-w-sm grid-cols-4 gap-2">
+                {STEPS.map(([delta, label]) => (
+                  <Button
+                    key={delta}
+                    variant="outline"
+                    className="h-11 touch-manipulation"
+                    disabled={
+                      delta < 0
+                        ? !currentChunk ||
+                          (currentChunkIndex === 0 && !completed)
+                        : completed || currentChunkIndex >= chunks.length - 1
+                    }
+                    onClick={() => stepChunks(delta)}
+                  >
+                    {label}
+                  </Button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap justify-center gap-2">
+                {sourceUnitId && (
+                  <Button variant="outline" onClick={() => void openSource()}>
+                    元画像
+                  </Button>
+                )}
                 {chunks[currentChunkIndex]?.review && (
                   <Button
                     onClick={() => {
@@ -979,6 +1215,10 @@ export default function FlashReader() {
                       src={sourceUrl}
                       alt="取り込み時の元画面"
                       className="w-full h-auto"
+                      onError={() => {
+                        closeSource();
+                        setImportError("元画像を表示できませんでした");
+                      }}
                     />
                     {sourceBox && (
                       <div

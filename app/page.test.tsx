@@ -1234,3 +1234,442 @@ it("保存待ち中も読み始められ、連打で重複せず、完了後に�
     vi.useRealTimers();
   }
 });
+
+describe("本棚の既読管理とiPhone向けの読書操作", () => {
+  beforeEach(() => localStorage.clear());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  const button = (name: string) => screen.getByRole("button", { name });
+  function bookItem(title: string) {
+    const item = shelfRow(title).closest("li");
+    if (!item) throw new Error(`${title} has no shelf item`);
+    return within(item);
+  }
+  const shelfTitles = () =>
+    screen
+      .queryAllByRole("button", { name: "続きから" })
+      .map(
+        (resume) => resume.parentElement?.querySelector("span")?.textContent
+      );
+  const isPlaying = () => screen.queryByText("一時停止") !== null;
+  const contextText = () => screen.queryByTestId("reading-context");
+
+  async function openBookA() {
+    const view = await renderReadyPage();
+    await importFile(await bookA());
+    return { ...view, book: await storedBook(BOOK_A) };
+  }
+
+  // One figure page keeps its image; the other pages are text only.
+  async function lightweightFlashbook(): Promise<File> {
+    const zip = new JSZip();
+    // Minimal 100x200 VP8X WebP header
+    const image = new Uint8Array(31);
+    image.set([0x52, 0x49, 0x46, 0x46, 0x16, 0x00, 0x00, 0x00], 0);
+    image.set([0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x58], 8);
+    image.set([0x0a, 0x00, 0x00, 0x00, 0x00], 16);
+    image[24] = 99;
+    image[27] = 199;
+    image[30] = 1;
+    const digest = await crypto.subtle.digest("SHA-256", image);
+    const sha = Array.from(new Uint8Array(digest))
+      .map((byte) => byte.toString(16).padStart(2, "0"))
+      .join("");
+    zip.file("assets/pages/000002.webp", image);
+    const paragraph = (id: string, unitIds: string[], text: string) => ({
+      id,
+      kind: "paragraph",
+      canonicalText: text,
+      quality: "unreviewed",
+      sourceSpans: unitIds.map((unitId) => ({ unitId, startCp: 0, endCp: 1 })),
+    });
+    zip.file(
+      "book.json",
+      JSON.stringify({
+        schemaVersion: 1,
+        documentId: sha,
+        revisionId: sha,
+        title: "軽量な本",
+        language: "ja",
+        sourceKind: "kindle-capture",
+        coverage: "full-user-confirmed",
+        units: [
+          { id: "u1", ordinal: 1, widthPx: 100, heightPx: 200 },
+          {
+            id: "u2",
+            ordinal: 2,
+            imagePath: "assets/pages/000002.webp",
+            imageSha256: sha,
+          },
+        ],
+        blocks: [
+          paragraph("b1", ["u1"], "画像なし"),
+          paragraph("b2", ["u1", "u2"], "画像あり"),
+          { id: "b3", kind: "review", reason: "figure", sourceUnitIds: ["u2"] },
+        ],
+      })
+    );
+    return fileFromBytes(
+      "light.flashbook.zip",
+      await zip.generateAsync({ type: "uint8array" })
+    );
+  }
+
+  it("状態タブは件数を示し、選んだ状態の本だけを並べる", async () => {
+    const reading = createTextDocument("読みかけの本文");
+    const unread = createTextDocument("まだの本文");
+    const completed = createTextDocument("終えた本文");
+    for (const book of [reading, unread, completed])
+      await bookStore.saveTextBook(book);
+    savePosition(reading, 2);
+    bookStore.markBookCompleted(completed);
+    await renderReadyPage();
+
+    expect(button("すべて 3")).toHaveAttribute("aria-pressed", "true");
+    expect(shelfTitles()).toHaveLength(3);
+    for (const [name, title] of [
+      ["読書中 1", reading.title],
+      ["未読 1", unread.title],
+      ["読了 1", completed.title],
+    ]) {
+      fireEvent.click(button(name));
+      expect(shelfTitles()).toEqual([title]);
+    }
+
+    fireEvent.click(bookItem(completed.title).getByText("未読に戻す"));
+    expect(shelfTitles()).toEqual([]);
+    expect(screen.getByText("該当する本はありません")).toBeInTheDocument();
+    fireEvent.click(button("未読 2"));
+    expect(shelfTitles()).toHaveLength(2);
+  });
+
+  it("開いている本を手動で読了にし、未読へ戻すと記録を消したまま画面を閉じる", async () => {
+    const { book, unmount } = await openBookA();
+    await readChunks(3);
+    fireEvent.click(bookItem(BOOK_A).getByText("読了にする"));
+    expect(shelfRow(BOOK_A)).toHaveTextContent("読了 · 100%");
+    expect(savedPosition(book).completed).toBe(true);
+    expect(screen.getByRole("progressbar")).toHaveAttribute(
+      "aria-valuenow",
+      "100"
+    );
+    expect(button("開始")).toBeDisabled();
+
+    fireEvent.click(bookItem(BOOK_A).getByText("未読に戻す"));
+    expect(shelfRow(BOOK_A)).toHaveTextContent("未読 · 0%");
+    expect(flashText()).toBe("テキストを入力して開始ボタンを押してください");
+    expect(savedPosition(book)).toBeNull();
+    await reload(unmount);
+    expect(shelfRow(BOOK_A)).toHaveTextContent("未読 · 0%");
+  });
+
+  it("読了の手動保存が拒否されたら、元の状態を残して知らせる", async () => {
+    const { book } = await openBookA();
+    const before = savedPosition(book);
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    fireEvent.click(bookItem(BOOK_A).getByText("読了にする"));
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "読了状態を保存できません"
+    );
+    expect(shelfRow(BOOK_A)).toHaveTextContent("読書中 · 0%");
+    expect(savedPosition(book)).toEqual(before);
+  });
+
+  it("削除は2段階で確認し、開いている本なら読書画面も閉じる", async () => {
+    const { book, unmount } = await openBookA();
+    await importFile(await bookB());
+    fireEvent.click(resumeButton(BOOK_A));
+
+    fireEvent.click(bookItem(BOOK_A).getByText("削除"));
+    // The second tap of a double tap lands on the last button.
+    expect(bookItem(BOOK_A).getAllByRole("button").at(-1)).toHaveTextContent(
+      "キャンセル"
+    );
+    fireEvent.click(bookItem(BOOK_A).getByText("キャンセル"));
+    expect(bookItem(BOOK_A).queryByText("本当に削除")).toBeNull();
+    expect(await listBooks()).toHaveLength(2);
+
+    fireEvent.click(bookItem(BOOK_A).getByText("削除"));
+    await act(async () => {
+      fireEvent.click(bookItem(BOOK_A).getByText("本当に削除"));
+    });
+    expect(shelfTitles()).toEqual([BOOK_B]);
+    expect(flashText()).toBe("テキストを入力して開始ボタンを押してください");
+    expect((await listBooks()).map((saved) => saved.title)).toEqual([BOOK_B]);
+    expect(savedPosition(book)).toBeNull();
+    await reload(unmount);
+    expect(shelfTitles()).toEqual([BOOK_B]);
+  });
+
+  it("別の本を削除しても、読んでいる本の位置を保つ", async () => {
+    await openBookA();
+    await importFile(await bookB());
+    await readChunks(1);
+    fireEvent.click(bookItem(BOOK_A).getByText("削除"));
+    await act(async () => {
+      fireEvent.click(bookItem(BOOK_A).getByText("本当に削除"));
+    });
+    expect(shelfTitles()).toEqual([BOOK_B]);
+    expect(flashText()).toBe("やゆよらり");
+  });
+
+  it("貼り付けた本文を削除したら入力欄にも残さず、削除に失敗したら本を残す", async () => {
+    await renderReadyPage();
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "消す予定の本文" },
+    });
+    await act(async () => {
+      fireEvent.click(button("開始"));
+    });
+    fireEvent.click(button("一時停止"));
+    const denied = vi.spyOn(indexedDB, "open").mockImplementation(() => {
+      throw new DOMException("denied", "SecurityError");
+    });
+    const remove = async () => {
+      fireEvent.click(bookItem("消す予定の本文").getByText("削除"));
+      await act(async () => {
+        fireEvent.click(bookItem("消す予定の本文").getByText("本当に削除"));
+      });
+    };
+    await remove();
+    expect(screen.getByRole("alert")).toHaveTextContent("本を削除できません");
+    expect(flashText()).toBe("消す予定の");
+
+    denied.mockRestore();
+    await remove();
+    expect(shelfTitles()).toEqual([]);
+    expect(screen.getByRole("textbox")).toHaveValue("");
+  });
+
+  it("目次から見出しへ移動すると、停止状態でその位置を保存する", async () => {
+    await renderReadyPage();
+    await importFile(
+      await epubFile("toc.epub", "目次の本", [
+        { heading: "第一章🌸", paragraphs: ["あいうえおかきくけこ"] },
+        { heading: "第二章", paragraphs: ["さしすせそ"] },
+      ])
+    );
+    const book = await storedBook("目次の本");
+    expect(
+      screen.getByText("第一章🌸", { selector: "p.truncate" })
+    ).toBeVisible();
+    fireEvent.click(button("開始"));
+    fireEvent.click(button("目次"));
+    const toc = within(screen.getByRole("dialog"));
+    expect(toc.getByRole("button", { name: /第一章🌸/ })).toHaveAttribute(
+      "aria-current",
+      "location"
+    );
+    fireEvent.click(toc.getByRole("button", { name: /第二章/ }));
+
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expectStopped();
+    expect(flashText()).toBe("第二章");
+    expect(
+      screen.getByText("第二章", { selector: "p.truncate" })
+    ).toBeVisible();
+    expect(savedPosition(book)).toMatchObject({ blockId: "b3", offsetCp: 0 });
+  });
+
+  it("見出しのない本には目次を出さない", async () => {
+    await renderReadyPage();
+    await importFile(await bookB());
+    expect(screen.queryByRole("button", { name: "目次" })).toBeNull();
+  });
+
+  it("巻き戻しとコマ送りは両端で止まり、読了から戻ると読書中になる", async () => {
+    const { book } = await openBookA();
+    expect(button("-1")).toBeDisabled();
+    fireEvent.click(button("+1"));
+    fireEvent.click(button("+1"));
+    fireEvent.click(button("+1"));
+    expect(flashText()).toBe("おか🍣きく");
+    expect(savedPosition(book)).toMatchObject({ blockId: "b2", offsetCp: 5 });
+    fireEvent.click(button("-1"));
+    expect(flashText()).toBe("あ😀いうえ");
+    fireEvent.click(button("-15"));
+    expect(flashText()).toBe("第一章🌸は");
+
+    fireEvent.click(bookItem(BOOK_A).getByText("読了にする"));
+    expect(button("+1")).toBeDisabled();
+    fireEvent.click(button("-5"));
+    expect(savedPosition(book).completed).toBe(false);
+    expect(shelfRow(BOOK_A)).toHaveTextContent("読書中");
+    expect(button("開始")).toBeEnabled();
+  });
+
+  it("表示枠のタップで再生と一時停止を切り替え、読了後は反応しない", async () => {
+    await renderReadyPage();
+    expect(button("タップで再生")).toBeDisabled();
+    await importFile(await bookA());
+    fireEvent.click(button("タップで再生"));
+    expect(isPlaying()).toBe(true);
+    fireEvent.click(button("タップで一時停止"));
+    expect(isPlaying()).toBe(false);
+    fireEvent.click(bookItem(BOOK_A).getByText("読了にする"));
+    expect(button("タップで再生")).toBeDisabled();
+  });
+
+  it("停止中だけ前後の文脈を示す", async () => {
+    await openBookA();
+    await readChunks(3);
+    expect(contextText()).toHaveTextContent(
+      "第一章🌸はじまり あ😀いうえおか🍣きくけこさしす たちつ🐱てと なにぬねの"
+    );
+    expect(contextText()?.querySelector("mark")).toHaveTextContent(
+      "おか🍣きく"
+    );
+    fireEvent.click(button("開始"));
+    expect(contextText()).toBeNull();
+  });
+
+  it("残り時間を設定速度から示し、読了後は消す", async () => {
+    await renderReadyPage();
+    await importFile(
+      fileFromBytes("long.txt", new TextEncoder().encode("あ".repeat(601)))
+    );
+    expect(screen.getByText("残り約 3 分")).toBeInTheDocument();
+    for (let step = 0; step < 61; step++) fireEvent.click(button("+1"));
+    expect(screen.getByText("残り1分未満")).toBeInTheDocument();
+    fireEvent.click(
+      bookItem("あ".repeat(60)).getByRole("button", { name: "読了にする" })
+    );
+    expect(screen.queryByText(/^残り/)).not.toBeInTheDocument();
+  });
+
+  it("軽量なflashbookでは画像のある箇所だけ元画像を出し、確認箇所のタップでは再生しない", async () => {
+    await renderReadyPage();
+    await importFile(await lightweightFlashbook());
+    expect(flashText()).toBe("画像なし");
+    expect(screen.queryByText("元画像")).not.toBeInTheDocument();
+    fireEvent.click(button("+1"));
+    expect(flashText()).toBe("画像あり");
+    vi.stubGlobal(
+      "URL",
+      class extends URL {
+        static createObjectURL = () => "blob:source";
+        static revokeObjectURL = () => {};
+      }
+    );
+    await act(async () => {
+      fireEvent.click(button("元画像"));
+    });
+    expect(screen.getByAltText("取り込み時の元画面")).toBeInTheDocument();
+    fireEvent.click(button("+1"));
+    expect(screen.queryByAltText("取り込み時の元画面")).toBeNull();
+    expect(flashText()).toBe("原文の確認が必要です");
+    expect(button("タップで再生")).toBeDisabled();
+    expect(contextText()).toBeNull();
+    expect(button("元画像")).toBeInTheDocument();
+  });
+
+  it("再生中だけ画面のスリープを止め、拒否されても読書を続ける", async () => {
+    const release = vi.fn(async () => {});
+    const request = vi.fn(async () => ({ release }));
+    Object.defineProperty(navigator, "wakeLock", {
+      value: { request },
+      configurable: true,
+    });
+    try {
+      await openBookA();
+      expect(request).not.toHaveBeenCalled();
+      await act(async () => {
+        fireEvent.click(button("開始"));
+      });
+      expect(request).toHaveBeenCalledWith("screen");
+      expect(release).not.toHaveBeenCalled();
+      await act(async () => {
+        fireEvent.click(button("一時停止"));
+      });
+      expect(release).toHaveBeenCalledTimes(1);
+
+      request.mockRejectedValueOnce(new DOMException("no", "NotAllowedError"));
+      await act(async () => {
+        fireEvent.click(button("開始"));
+      });
+      expect(isPlaying()).toBe(true);
+
+      // Paused before the browser answered: the late lock must not stay held.
+      fireEvent.click(button("一時停止"));
+      let grant: ((lock: { release: typeof release }) => void) | undefined;
+      request.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            grant = resolve;
+          })
+      );
+      fireEvent.click(button("開始"));
+      fireEvent.click(button("一時停止"));
+      await act(async () => grant?.({ release }));
+      expect(release).toHaveBeenCalledTimes(2);
+    } finally {
+      Reflect.deleteProperty(navigator, "wakeLock");
+    }
+  });
+
+  it("書き出したバックアップを復元すると、開いている本の位置と設定も戻る", async () => {
+    const { book } = await openBookA();
+    await readChunks(3);
+    let exported: Blob | undefined;
+    vi.stubGlobal(
+      "URL",
+      class extends URL {
+        static createObjectURL = (blob: Blob) => {
+          exported = blob;
+          return "blob:backup";
+        };
+        static revokeObjectURL = () => {};
+      }
+    );
+    const click = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => {});
+    openSettings();
+    fireEvent.click(screen.getByRole("radio", { name: "High (600 CPM)" }));
+    fireEvent.click(button("バックアップを書き出す"));
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(exported?.type).toBe("application/json");
+    const raw = bookStore.exportReadingBackup();
+
+    fireEvent.click(screen.getByRole("radio", { name: "Low (150 CPM)" }));
+    fireEvent.keyDown(screen.getByRole("slider"), { key: "ArrowRight" });
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    fireEvent.click(button("最初から読む"));
+    expect(savedPosition(book)).toMatchObject({ blockId: "b1", offsetCp: 0 });
+
+    openSettings();
+    const restore = async (content: string) => {
+      await act(async () => {
+        fireEvent.change(screen.getByLabelText("バックアップから復元"), {
+          target: {
+            files: [
+              fileFromBytes("backup.json", new TextEncoder().encode(content)),
+            ],
+          },
+        });
+      });
+    };
+    await restore('{"version":2}');
+    expect(
+      within(screen.getByRole("dialog")).getByRole("alert")
+    ).toHaveTextContent("バックアップとして読み込めません");
+    expect(savedPosition(book)).toMatchObject({ blockId: "b1", offsetCp: 0 });
+
+    await restore(raw);
+    expect(
+      screen.getByText("1冊分の読書記録と設定を復元しました。")
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("radio", { name: "High (600 CPM)" })
+    ).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByText("チャンクサイズ: 5 文字")).toBeInTheDocument();
+    expect(flashText()).toBe("おか🍣きく");
+    expect(savedPosition(book)).toMatchObject({ blockId: "b2", offsetCp: 5 });
+  });
+});
