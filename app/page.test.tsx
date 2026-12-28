@@ -1672,4 +1672,35 @@ describe("本棚の既読管理とiPhone向けの読書操作", () => {
     expect(flashText()).toBe("おか🍣きく");
     expect(savedPosition(book)).toMatchObject({ blockId: "b2", offsetCp: 5 });
   });
+
+  it("同梱サンプル本を1タップで本棚に追加して開け、再タップで重複しない", async () => {
+    render(<Page />);
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /Flash Text 使い方ガイド/ })
+      ).toBeEnabled()
+    );
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: /Flash Text 使い方ガイド/ })
+      );
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByText("Flash Text 使い方ガイド・取り込み済み範囲")
+      ).toBeInTheDocument()
+    );
+    expect(screen.getByRole("button", { name: "目次" })).toBeInTheDocument();
+
+    const shelfBefore = await bookStore.listBooks();
+    expect(shelfBefore).toHaveLength(1);
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: /Flash Text 使い方ガイド/ })
+      );
+    });
+    const shelfAfter = await bookStore.listBooks();
+    expect(shelfAfter).toHaveLength(1);
+  });
 });

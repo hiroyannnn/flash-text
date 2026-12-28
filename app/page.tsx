@@ -56,6 +56,11 @@ import {
   saveReaderSettings,
 } from "@/lib/reader-settings";
 import {
+  SAMPLE_BOOK_CATALOG,
+  type SampleBookEntry,
+  loadSampleBook,
+} from "@/lib/sample-books";
+import {
   type Chunk,
   chunkIndexAt,
   contextWindow,
@@ -361,6 +366,31 @@ export default function FlashReader() {
     setCurrentChunkIndex(index);
     setCompleted(isCompleted);
     setIsPlaying(false);
+  };
+
+  const handleOpenSampleBook = async (entry: SampleBookEntry) => {
+    const existing = books.find((book) => book.documentId === entry.documentId);
+    if (existing) {
+      openBook(existing);
+      return;
+    }
+    setImportError("");
+    setImporting(true);
+    try {
+      const book = await loadSampleBook(entry.id);
+      await saveBook(book);
+      putOnShelf(book);
+      void reloadBooks();
+      openBook(book);
+    } catch (error) {
+      setImportError(
+        error instanceof Error
+          ? error.message
+          : "サンプル本の読み込みに失敗しました"
+      );
+    } finally {
+      setImporting(false);
+    }
   };
 
   const handleImport = async (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -737,6 +767,27 @@ export default function FlashReader() {
               onChange={handleImport}
               disabled={busy}
             />
+            <div className="space-y-2 rounded-md border p-3">
+              <p className="text-xs font-medium text-muted-foreground">
+                サンプル本で試す（著作権フリー・1タップで本棚へ追加）
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {SAMPLE_BOOK_CATALOG.map((entry) => (
+                  <Button
+                    key={entry.id}
+                    variant="outline"
+                    className="h-auto min-h-11 touch-manipulation flex-col items-start py-2 text-left"
+                    disabled={busy}
+                    onClick={() => void handleOpenSampleBook(entry)}
+                  >
+                    <span className="font-medium">{entry.title}</span>
+                    <span className="text-xs font-normal text-muted-foreground">
+                      {entry.subtitle}
+                    </span>
+                  </Button>
+                ))}
+              </div>
+            </div>
             {importing && <output>取り込み中...</output>}
             {importError && (
               <p role="alert" className="text-destructive">
