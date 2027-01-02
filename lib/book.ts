@@ -276,7 +276,8 @@ export async function importEpub(file: File): Promise<BookDocument> {
   const base = opfPath.includes("/")
     ? opfPath.slice(0, opfPath.lastIndexOf("/") + 1)
     : "";
-  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  // Not the bare ArrayBuffer: Node's WebCrypto can reject it under jsdom.
+  const hash = await crypto.subtle.digest("SHA-256", new Uint8Array(bytes));
   const documentId = Array.from(new Uint8Array(hash))
     .map((byte) => byte.toString(16).padStart(2, "0"))
     .join("");

@@ -259,6 +259,19 @@ async function readChunks(count: number) {
   }
 }
 
+function setVisibility(state: DocumentVisibilityState) {
+  Object.defineProperties(document, {
+    visibilityState: { value: state, configurable: true },
+    hidden: { value: state === "hidden", configurable: true },
+  });
+  fireEvent(document, new Event("visibilitychange"));
+}
+
+function restoreVisibility() {
+  Reflect.deleteProperty(document, "visibilityState");
+  Reflect.deleteProperty(document, "hidden");
+}
+
 async function reload(unmount: () => void) {
   unmount();
   const view = render(<Page />);
@@ -404,6 +417,92 @@ describe("EPUB取り込みから続きからまでの統合受入", () => {
       expectStopped();
     }
   );
+
+  it("再生中にタブが隠れると表示中の位置で止まり、戻っても再開せず、開始で未読部分から続く", async () => {
+    expect(document.visibilityState).toBe("visible");
+    await renderReadyPage();
+    await importFile(await bookA());
+    const book = await storedBook(BOOK_A);
+    await readChunks(2);
+    const position = { blockId: "b2", offsetCp: 0 };
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(screen.getByText("開始"));
+      await advanceReading(500);
+      expect(screen.getByText("一時停止")).toBeInTheDocument();
+      expect(flashText()).toBe("あ😀いうえ");
+
+      setVisibility("hidden");
+      expectStopped();
+      await advanceReading(5000);
+      expect(flashText()).toBe("あ😀いうえ");
+      expect(savedPosition(book)).toMatchObject(position);
+
+      setVisibility("visible");
+      await advanceReading(5000);
+      expectStopped();
+      expect(flashText()).toBe("あ😀いうえ");
+      expect(savedPosition(book)).toMatchObject(position);
+
+      fireEvent.click(screen.getByText("開始"));
+      // The interrupted chunk gets its full display time again.
+      await advanceReading(999);
+      expect(flashText()).toBe("あ😀いうえ");
+      await advanceReading(1);
+      expect(flashText()).toBe("おか🍣きく");
+    } finally {
+      restoreVisibility();
+    }
+  });
+
+  it("位置を保存できないままタブが隠れても、読みかけの位置を保ち、戻ってから保存できる", async () => {
+    const { unmount } = await renderReadyPage();
+    await importFile(await bookA());
+    const book = await storedBook(BOOK_A);
+    await readChunks(2);
+    const key = `flash-position:${book.documentId}`;
+    const before = localStorage.getItem(key);
+    const originalSetItem = Storage.prototype.setItem;
+    const write = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(function (this: Storage, storageKey, value) {
+        if (storageKey === key)
+          throw new DOMException("storage unavailable", "QuotaExceededError");
+        originalSetItem.call(this, storageKey, value);
+      });
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(screen.getByText("開始"));
+      await advanceReading(1000);
+      expect(flashText()).toBe("おか🍣きく");
+
+      for (const state of ["hidden", "visible"] as const) {
+        setVisibility(state);
+        await advanceReading(5000);
+        expectStopped();
+        expect(flashText()).toBe("おか🍣きく");
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          "読書位置を保存できません"
+        );
+        expect(localStorage.getItem(key)).toBe(before);
+      }
+    } finally {
+      restoreVisibility();
+      vi.useRealTimers();
+    }
+
+    write.mockRestore();
+    fireEvent.click(screen.getByRole("button", { name: "保存を再試行" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(savedPosition(book)).toMatchObject({ blockId: "b2", offsetCp: 5 });
+
+    await reload(unmount);
+    fireEvent.click(resumeButton(BOOK_A));
+    expect(flashText()).toBe("おか🍣きく");
+    expectStopped();
+  });
 
   it("保存位置の読取拒否中は既存値を上書きせず、再読込で保存位置へ戻れる", async () => {
     const { unmount } = render(<Page />);
